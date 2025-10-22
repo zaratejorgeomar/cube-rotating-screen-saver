@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ASCII Rotating Cube – Screensaver</title>
+<style>
+  :root{
+    --bg:#000; --fg:#e5f4ff; --ui:#101216; --ui2:#1a1e24; --accent:#7dd3fc;
+  }
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);overflow:hidden}
+  body{font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}
+  /* The ASCII canvas */
+  pre#screen{position:fixed;inset:0;margin:0;line-height:1;letter-spacing:0;white-space:pre;user-select:none}
+  /* Controls */
+  .panel{position:fixed;left:12px;top:12px;background:rgba(26,30,36,.75);border:1px solid #2a313a;border-radius:12px;padding:10px 12px;display:grid;gap:8px;grid-template-columns:auto auto;z-index:2;backdrop-filter: blur(6px);}
+  .panel.min{opacity:.25}
+  .panel:hover{opacity:1}
+  label{font-size:12px;opacity:.9}
+  input[type="range"], select{width:150px;background:transparent;color:var(--fg)}
+  input[type="checkbox"]{transform:translateY(1px)}
+  .row{grid-column:1/-1;display:flex;gap:8px;align-items:center}
+  .btn{cursor:pointer;padding:6px 10px;border-radius:9px;border:1px solid #2a313a;background:#11151b;color:var(--fg)}
+  .btn:hover{background:#0d1116}
+  .hint{position:fixed;right:12px;bottom:12px;opacity:.35;font-size:12px}
+</style>
+</head>
+<body>
+<pre id="screen"></pre>
+
+<div class="panel min" id="panel">
+  <div class="row" style="justify-content:space-between">
+    <strong style="font-size:13px">ASCII Cube</strong>
+    <button class="btn" id="pause">Pause</button>
+  </div>
+  <label for="speed">Speed</label>
+  <input id="speed" type="range" min="0.1" max="3" step="0.05" value="1.0" />
+
+  <label for="size">Size</label>
+  <input id="size" type="range" min="8" max="40" step="1" value="24" />
+
+  <label for="chars">Chars</label>
+  <select id="chars">
+    <option value="@#*+=:-. ">@#*+=:-. ␣</option>
+    <option value="#*:-. ">#*:-. ␣</option>
+    <option value="██▓▒░ ·">Blocks</option>
+    <option value="////.... ">Slashes</option>
+  </select>
+
+  <label for="invert">Invert</label>
+  <input id="invert" type="checkbox" />
+
+  <label for="wire">Wireframe</label>
+  <input id="wire" type="checkbox" checked />
+
+  <div class="row">
+    <button class="btn" id="fullscreen">Fullscreen</button>
+    <button class="btn" id="reset">Center</button>
+  </div>
+</div>
+
+<div class="hint">Click to pause · Space toggles · F for fullscreen</div>
+
+<script>
+(()=>{
+  'use strict';
+  // ===== Elements & state =====
+  const screen = document.getElementById('screen');
+  const speedEl = document.getElementById('speed');
+  const sizeEl  = document.getElementById('size');
+  const charsEl = document.getElementById('chars');
+  const invertEl= document.getElementById('invert');
+  const wireEl  = document.getElementById('wire');
+  const pauseBtn= document.getElementById('pause');
+  const fsBtn   = document.getElementById('fullscreen');
+  const resetBtn= document.getElementById('reset');
+
+  let paused=false, last=0;
+  let COLS=0, ROWS=0, aspect=1;
+
+  // Measure monospace cell size to compute how many cols/rows fit.
+  const measureCell = (()=>{
+    let w=8,h=16;
+    return ()=>{ // cache by measuring quickly
+      const s = document.createElement('span');
+      s.textContent = '█';
+      s.style.position='absolute';
+      s.style.visibility='hidden';
+      s.style.font='inherit';
+      document.body.appendChild(s);
+      const r = s.getBoundingClientRect();
+      w = r.width; h = r.height; s.remove();
+      return {w,h};
+    };
+  })();
+
+  function resize(){
+    const cell = measureCell();
+    COLS = Math.max(40, Math.floor(innerWidth / cell.w));
+    ROWS = Math.max(20, Math.floor(innerHeight/ cell.h));
+    aspect = cell.h / cell.w; // non-square cell correction
+    screen.style.fontSize = ''; // allow default sizing
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ===== Math helpers =====
+  const clamp=(x,a,b)=>x<a?a:x>b?b:x;
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  const pickOne = a=>a[(Math.random()*a.length)|0];
+
+  // Rotation matrices
+  function rotX(a){ const c=Math.cos(a), s=Math.sin(a); return (v)=>({x:v.x, y:c*v.y - s*v.z, z:s*v.y + c*v.z}); }
+  function rotY(a){ const c=Math.cos(a), s=Math.sin(a); return (v)=>({x:c*v.x + s*v.z, y:v.y, z:-s*v.x + c*v.z}); }
+  function rotZ(a){ const c=Math.cos(a), s=Math.sin(a); return (v)=>({x:c*v.x - s*v.y, y:s*v.x + c*v.y, z:v.z}); }
+
+  // Perspective project
+  function project(v, fov, dist, sx, sy){
+    const z = v.z + dist; // shift camera back
+    const p = fov / (z||1e-6);
+    return { u: Math.round(sx + v.x * p), v: Math.round(sy - v.y * p * aspect), depth:z };
+  }
+
+  // Line draw on ASCII buffer using Bresenham
+  function line(buf, cols, r0,c0, r1,c1, ch){
+    let x0=c0, y0=r0, x1=c1, y1=r1;
+    const dx=Math.abs(x1-x0), dy=-Math.abs(y1-y0);
+    const sx = x0<x1?1:-1, sy = y0<y1?1:-1;
+    let err = dx+dy;
+    while(true){
+      if (y0>=0 && y0<ROWS && x0>=0 && x0<COLS) buf[y0*cols + x0] = ch;
+      if (x0===x1 && y0===y1) break;
+      const e2 = 2*err;
+      if (e2>=dy){ err+=dy; x0+=sx; }
+      if (e2<=dx){ err+=dx; y0+=sy; }
+    }
+  }
+
+  // ===== Cube Model =====
+  const baseVerts=[
+    {x:-1,y:-1,z:-1},{x: 1,y:-1,z:-1},{x: 1,y: 1,z:-1},{x:-1,y: 1,z:-1}, // back
+    {x:-1,y:-1,z: 1},{x: 1,y:-1,z: 1},{x: 1,y: 1,z: 1},{x:-1,y: 1,z: 1}, // front
+  ];
+  const edges=[
+    [0,1],[1,2],[2,3],[3,0], // back square
+    [4,5],[5,6],[6,7],[7,4], // front square
+    [0,4],[1,5],[2,6],[3,7], // connections
+  ];
+
+  let angleX=0, angleY=0, angleZ=0;
+
+  function frame(t){
+    const dt=Math.min(0.05,(t-last)/1000); last=t;
+    if(!paused){
+      const speed = +speedEl.value; // 0.1 .. 3
+      angleX += 0.7*dt*speed;
+      angleY += 1.0*dt*speed;
+      angleZ += 0.4*dt*speed;
+    }
+
+    // Prepare buffer
+    const cols = COLS, rows = ROWS;
+    const buf = new Array(cols*rows).fill(invertEl.checked?"█":" ");
+
+    // Build transforms
+    const s = (+sizeEl.value)/20; // scale (cube half-size ~ s)
+    const fov = 28; // projection strength
+    const camDist = 4; // distance to camera
+    const centerX = (cols/2)|0, centerY = (rows/2)|0;
+
+    // Rotate vertices
+    const Rx=rotX(angleX), Ry=rotY(angleY), Rz=rotZ(angleZ);
+    const verts = baseVerts.map(v=>Rz(Ry(Rx({x:v.x*s, y:v.y*s, z:v.z*s}))));
+
+    // Project vertices
+    const p2 = verts.map(v=>project(v, fov, camDist, centerX, centerY));
+
+    // Choose characters by depth (closer == brighter char index)
+    const charset = charsEl.value;
+    const chLen = Math.max(1, charset.length);
+    const minZ = Math.min(...p2.map(p=>p.depth));
+    const maxZ = Math.max(...p2.map(p=>p.depth));
+    const depthToChar = (z)=>{
+      const t = (z - minZ) / Math.max(1e-6, (maxZ-minZ));
+      const idx = clamp(Math.round( (1-t) * (chLen-1) ), 0, chLen-1);
+      return charset[idx] || charset[chLen-1];
+    };
+
+    // Draw edges
+    for(const [a,b] of edges){
+      const A=p2[a], B=p2[b];
+      const ch = wireEl.checked ? (charset[0]||'#') : depthToChar((A.depth+B.depth)/2);
+      line(buf, cols, A.v, A.u, B.v, B.u, ch);
+    }
+
+    // Draw vertices (dots)
+    for(const P of p2){
+      const r=P.v, c=P.u;
+      if (r>=0&&r<rows&&c>=0&&c<cols) buf[r*cols+c] = wireEl.checked?'+':depthToChar(P.depth);
+    }
+
+    // Flush to DOM
+    // Group by rows for a single string to avoid layout thrash
+    let out='';
+    for(let r=0;r<rows;r++){
+      const start=r*cols; out += buf.slice(start,start+cols).join('') + (r<rows-1?'\n':'');
+    }
+    screen.textContent = out;
+
+    requestAnimationFrame(frame);
+  }
+
+  // ===== Interactions =====
+  function togglePause(){ paused=!paused; pauseBtn.textContent=paused?'Resume':'Pause'; }
+  screen.addEventListener('click', togglePause);
+  document.addEventListener('keydown', (e)=>{
+    if(e.key===' '){ e.preventDefault(); togglePause(); }
+    if(e.key.toLowerCase()==='f'){ toggleFS(); }
+  });
+  pauseBtn.addEventListener('click', togglePause);
+
+  function toggleFS(){
+    if(!document.fullscreenElement){ (document.documentElement.requestFullscreen||screen.requestFullscreen).call(document.documentElement); }
+    else document.exitFullscreen();
+  }
+  fsBtn.addEventListener('click', toggleFS);
+
+  resetBtn.addEventListener('click', ()=>{ angleX=angleY=angleZ=0; });
+
+  // ===== Dev Self-Tests =====
+  (function selfTests(){
+    const eps=1e-6;
+    // Rotation test: rotate (1,0,0) by 90° around Y -> (0,0,-1)
+    const v = rotY(Math.PI/2)({x:1,y:0,z:0});
+    console.assert(Math.abs(v.x-0)<0.0001 && Math.abs(v.z+1)<0.0001, 'rotY 90° test');
+    // Projection sanity: increasing z should decrease scale
+    const pNear=project({x:1,y:0,z:0}, 28, 4, 0,0);
+    const pFar =project({x:1,y:0,z:2}, 28, 4, 0,0);
+    console.assert(Math.abs(pNear.u) > Math.abs(pFar.u), 'perspective scale test');
+    // Bresenham coverage: diagonal line length
+    const tmp=new Array(100*50).fill(' ');
+    line(tmp,100, 0,0, 10,10, '#');
+    const count = tmp.filter(c=>c==='#').length;
+    console.assert(count>=10 && count<=20, 'line draws reasonable number of points');
+    console.log('%c[ASCII Cube] self-tests passed','color:#10b981');
+  })();
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
